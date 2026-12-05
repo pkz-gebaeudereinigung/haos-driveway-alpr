@@ -35,8 +35,15 @@ Home-Assistant-Entitäten. Die Oberfläche ist als Admin-Ingress konfiguriert.
 
 Für den Test einmal in die Einfahrt fahren. Eine vorherige bestätigte Ausfahrt ist nicht erforderlich. Im Testmodus werden keine Pushs
 verschickt. Die Berichte zeigen Zeit bis zum Bild, Erkennungsdauer und
-Messwerte der beiden Backends auf denselben Frames. Eine Bestätigung braucht eine Fahrzeugspur in Einfahrtrichtung und zwei eindeutige
-Kennzeichentreffer. Parkende und ausfahrende Fahrzeuge werden ignoriert. Für dasselbe
+Messwerte der beiden Backends auf denselben Frames. Eine Bestätigung braucht eine Fahrzeugspur in Einfahrtrichtung und mindestens
+einen eindeutig derselben Spur zugeordneten exakten Kennzeichentreffer mit
+einer minimalen OCR-Zeichenkonfidenz von 0,92. Die Linienquerung kann vor oder
+nach der Kennzeichenlesung liegen. Schwächere Treffer lösen keinen Push aus.
+Die Linie und der Toleranzbereich beziehen sich auf den konfigurierten
+Bildausschnitt. Die Berichte nennen Positionsverlauf, relative Fahrzeuggröße,
+Treffer freigegebener Kennzeichen und die Entscheidung pro Spur. Im
+Produktivmodus erfassen sie auch die Zeit von der Erkennung des Ring-Auslösers
+bis zur Annahme der Push-Anfrage durch Home Assistant. Parkende und ausfahrende Fahrzeuge werden ignoriert. Für dasselbe
 Kennzeichen gilt standardmäßig eine Sperre von 180 Sekunden. Die App versucht
 höchstens einen erneuten Streamabruf, falls der erste weniger als drei
 unterschiedliche Einzelbilder liefert. Produktionsbetrieb erfordert die separate Freigabe `production_allowed`.

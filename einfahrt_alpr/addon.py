@@ -262,7 +262,7 @@ class Worker:
                                 self.vehicle_event = event
                 if trigger and self.mode != "off":
                     if (not self.job or self.job.done()) and time.monotonic() >= self.next_stream_at:
-                        self.job = asyncio.create_task(self.analyze(self.mode, trigger))
+                        self.job = asyncio.create_task(self.analyze(self.mode, trigger, time.monotonic()))
                     else:
                         LOG.info("Ring-Ereignis zusammengefasst")
             except (asyncio.CancelledError, KeyboardInterrupt):
@@ -336,8 +336,9 @@ class Worker:
             report["stream_error"] = type(exc).__name__
         await queue.put(None)
 
-    async def analyze(self, mode, trigger="ring_motion"):
+    async def analyze(self, mode, trigger="ring_motion", trigger_at=None):
         started = time.monotonic()
+        trigger_at = started if trigger_at is None else trigger_at
         system_start = psutil.cpu_times()
         report = {"time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                   "mode": mode, "trigger": trigger, "frames": 0,
@@ -351,6 +352,7 @@ class Worker:
         selected = self.options["backend"]
         backends = (selected, "openvino" if selected == "cpu" else "cpu") if mode == "test" else (selected,)
         report["backends"] = {backend: {"samples": [], "crossings": []} for backend in backends}
+        report["geometry"] = {key: self.options[key] for key in ("roi", "direction_axis", "boundary", "margin", "inside")}
         reader = None
         empty_since = None
         empty_frames = 0
@@ -358,7 +360,7 @@ class Worker:
             deadline = started + self.options["max_seconds"]
             queue = asyncio.Queue(maxsize=1)
             reader = asyncio.create_task(self.read_stream(queue, report, deadline))
-            async with asyncio.timeout_at(deadline):
+            async with asyncio.timeout_at(deadline) as analysis_timeout:
                 while (jpeg := await queue.get()) is not None:
                     if self.mode != mode:
                         report["result"] = "abgebrochen"
@@ -393,6 +395,11 @@ class Worker:
                         elapsed = round(time.monotonic() - started, 3)
                         if plates:
                             stats.setdefault("first_match_s", elapsed)
+                            for plate, (_, _, confidence) in plates.items():
+                                hit = stats.setdefault("plate_hits", {}).setdefault(
+                                    self.plates[plate], {"count": 0, "best": 0})
+                                hit["count"] += 1
+                                hit["best"] = round(max(hit["best"], confidence), 3)
                         results = tracking[backend].step(vehicles, plates, elapsed)
                         for result in results:
                             perspective = self.options.get("size_evidence", "uncalibrated")
@@ -427,15 +434,25 @@ class Worker:
                                       vehicle=self.plates[plate],
                                       crossing_s=round(time.monotonic() - started, 3),
                                       confidence={k: outcome[k] for k in
-                                                  ("ocr_min", "ocr_frames", "vehicle_frames", "area_change_pct", "line_displacement", "size_indication")})
+                                                  ("ocr_best", "ocr_frames", "vehicle_frames", "area_change_pct", "line_displacement", "size_indication", "line_crossing_s")})
                         if due:
                             if mode == "production":
-                                await self.notify(plate)
+                                report["push_requested_s"] = round(time.monotonic() - trigger_at, 3)
+                                analysis_timeout.reschedule(None)
+                                try:
+                                    await self.notify(plate)
+                                except TimeoutError:
+                                    report["push"] = "Zeitüberschreitung beim Home-Assistant-Aufruf"
+                                    return
+                                report["push_accepted_s"] = round(time.monotonic() - trigger_at, 3)
                                 report["push"] = "von Home Assistant angenommen"
                             history[plate] = now
                             self.save_arrivals()
                         return
-                    if report["frames"] >= 36:
+                    exclusion = tracking[selected].exclusion()
+                    if exclusion and time.monotonic() - started >= 6:
+                        report["result"] = "Ankunft für sichtbare Spuren ausgeschlossen"
+                        report["exclusion_reason"] = exclusion
                         return
         except TimeoutError:
             report["limit_reached"] = True
@@ -450,6 +467,8 @@ class Worker:
             if reader is not None:
                 reader.cancel()
                 await asyncio.gather(reader, return_exceptions=True)
+            for backend in backends:
+                report["backends"][backend]["tracks"] = tracking[backend].diagnostics(self.plates)
             self.next_stream_at = time.monotonic() + 4
             report.pop("started_monotonic", None)
             report["duration_s"] = round(time.monotonic() - started, 3)
@@ -514,6 +533,10 @@ button{{padding:.65rem;margin:.25rem}}pre{{white-space:pre-wrap;overflow-wrap:an
                             async with aclosing(rtsp_frames(self.options["rtsp_url"], result)) as video:
                                 async for frame in video:
                                     result.setdefault("first_frame_s", round(time.monotonic() - started, 3))
+                                    if "frame_size" not in result:
+                                        decoded = cv2.imdecode(np.frombuffer(frame, np.uint8), cv2.IMREAD_COLOR)
+                                        if decoded is not None:
+                                            result["frame_size"] = [decoded.shape[1], decoded.shape[0]]
                                     seen.add(hashlib.sha256(frame).digest())
                                     if len(seen) >= 4:
                                         break
