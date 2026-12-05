@@ -4,7 +4,7 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_
 WORKDIR /app
 RUN --mount=type=secret,id=build_ca,target=/run/secrets/build_ca \
     if [ -f /run/secrets/build_ca ]; then export PIP_CERT=/run/secrets/build_ca; fi; \
-     pip install --no-cache-dir 'fast-alpr==0.4.0' 'onnxruntime-openvino==1.24.1' 'aiohttp==3.13.3' 'psutil==7.2.1'
+     pip install --no-cache-dir 'fast-alpr==0.4.0' 'onnxruntime-openvino==1.24.1' 'aiohttp==3.13.3' 'psutil==7.2.1' 'imageio-ffmpeg==0.6.0'
 COPY engine.py vehicle.py /app/
 RUN --mount=type=secret,id=build_ca,target=/run/secrets/build_ca \
     if [ -f /run/secrets/build_ca ]; then export SSL_CERT_FILE=/run/secrets/build_ca REQUESTS_CA_BUNDLE=/run/secrets/build_ca; fi; \

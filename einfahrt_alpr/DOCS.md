@@ -48,3 +48,15 @@ Updates erscheinen im App-Store nach Veröffentlichung einer neuen
 `version` in diesem Repository. Beim Entfernen zuerst die App stoppen,
 dann die App samt Daten deinstallieren und das Repository aus dem Store
 entfernen. Es werden keine bestehenden Automationen bearbeitet.
+
+## Direkter Ring-MQTT-Stream
+
+`rtsp_url` kann lokal auf den internen Ring-MQTT-Livestream des
+Kamerageräts zeigen. Der Server muss über das Supervisor-App-Netz erreichbar
+sein. Es wird kein Host-Port benötigt. Bei leerem Feld bleibt die
+Home-Assistant-Kameraquelle aktiv. Der RTSP-Decoder läuft nur während des
+Ereignisses. Kamerabilder werden nicht gespeichert.
+
+Der Stream endet nach einer bestätigten Ankunft, beim Ablauf des Zeitlimits
+oder wenn über mindestens vier Sekunden und sechs frische Bilder kein
+Fahrzeug im Einfahrtsbereich erkannt wurde.

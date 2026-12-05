@@ -1,5 +1,5 @@
 name: Einfahrt ALPR
-version: "0.2.2"
+version: "0.2.3"
 slug: einfahrt_alpr
 description: Ereignisgesteuerte lokale Kennzeichenerkennung mit Fahrtest
 arch: [amd64]
@@ -14,6 +14,7 @@ panel_admin: true
 options:
   test_on_start: true
   camera_entity: ""
+  rtsp_url: ""
   motion_entity: ""
   notify_service: ""
   plates: []
@@ -33,6 +34,7 @@ options:
 schema:
   test_on_start: bool
   camera_entity: str
+  rtsp_url: str
   motion_entity: str
   notify_service: str
   plates:

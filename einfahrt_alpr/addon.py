@@ -1,5 +1,6 @@
 """HAOS worker and administrator-only Supervisor ingress."""
 import asyncio
+from contextlib import aclosing
 from collections import deque
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -13,9 +14,11 @@ import re
 from pathlib import Path
 import secrets
 import time
+from urllib.parse import urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 import cv2
+from imageio_ffmpeg import get_ffmpeg_exe
 import numpy as np
 import psutil
 
@@ -81,9 +84,9 @@ class Inference:
 
 
 
-async def frames(response):
+async def frames(stream):
     buffer = bytearray()
-    async for chunk in response.content.iter_chunked(64 * 1024):
+    while chunk := await stream.read(64 * 1024):
         buffer.extend(chunk)
         while True:
             start = buffer.find(b"\xff\xd8\xff")
@@ -99,6 +102,39 @@ async def frames(response):
             frame = bytes(buffer[start:end + 2])
             del buffer[:end + 2]
             yield frame
+
+
+def validate_rtsp(value):
+    parsed = urlsplit(value)
+    if (parsed.scheme != "rtsp" or not parsed.hostname or parsed.port != 8554
+            or not re.fullmatch(r"[a-z0-9-]+-ring-mqtt", parsed.hostname)
+            or not re.fullmatch(r"/[a-fA-F0-9]{6,32}_live", parsed.path)
+            or parsed.query or parsed.fragment or parsed.username or parsed.password):
+        raise ValueError("Interne Ring-MQTT-RTSP-Adresse ohne Zugangsdaten erwartet")
+
+
+async def rtsp_frames(url, record):
+    validate_rtsp(url)
+    env = {k: v for k, v in os.environ.items() if k != "SUPERVISOR_TOKEN"}
+    process = await asyncio.create_subprocess_exec(
+        get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin",
+        "-rtsp_transport", "tcp", "-timeout", "6500000", "-analyzeduration", "700000",
+        "-probesize", "131072", "-threads", "1", "-i", url, "-map", "0:v:0",
+        "-an", "-sn", "-dn", "-vf", "fps=4", "-threads", "1",
+        "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=env,
+    )
+    try:
+        async for image in frames(process.stdout):
+            yield image
+        record["decoder_exit"] = await process.wait()
+    finally:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.communicate()
 
 
 class Worker:
@@ -161,6 +197,8 @@ class Worker:
             self.close_models()
             if mode != "off":
                 parse_roi(self.options["roi"])
+                if self.options.get("rtsp_url"):
+                    validate_rtsp(self.options["rtsp_url"])
                 self.plates = parse_plates(self.options["plates"])
                 self.load_arrivals()
                 for key, pattern in (
@@ -235,8 +273,28 @@ class Worker:
                 await asyncio.sleep(4)
             await asyncio.sleep(0.6)
 
-    async def read_stream(self, queue, report, deadline):
+    async def camera_frames(self, record):
+        rtsp_url = self.options.get("rtsp_url")
+        if rtsp_url:
+            record["transport"] = "rtsp"
+            async with aclosing(rtsp_frames(rtsp_url, record)) as video:
+                async for jpeg in video:
+                    yield jpeg
+            return
+        record["transport"] = "ha_mjpeg"
         camera = self.options["camera_entity"]
+        async with self.http.get(
+            f"{BASE}/api/camera_proxy_stream/{camera}",
+            timeout=ClientTimeout(sock_connect=4, sock_read=8),
+        ) as response:
+            record["http_status"] = response.status
+            response.raise_for_status()
+            if not response.headers.get("Content-Type", "").startswith("multipart/"):
+                raise ValueError("unexpected stream response")
+            async for jpeg in frames(response.content):
+                yield jpeg
+
+    async def read_stream(self, queue, report, deadline):
         used = set()
         next_sample = 0.0
         try:
@@ -246,16 +304,8 @@ class Worker:
                 record = {"attempt": attempt + 1, "unique_frames": 0}
                 report["streams"].append(record)
                 try:
-                    async with self.http.get(
-                        f"{BASE}/api/camera_proxy_stream/{camera}",
-                        timeout=ClientTimeout(sock_connect=4, sock_read=8),
-                    ) as response:
-                        record["http_status"] = response.status
-                        response.raise_for_status()
-                        if not response.headers.get("Content-Type", "").startswith("multipart/"):
-                            record["end"] = "unexpected_content_type"
-                            break
-                        async for jpeg in frames(response):
+                    async with aclosing(self.camera_frames(record)) as video:
+                        async for jpeg in video:
                             now = time.monotonic()
                             report.setdefault("first_frame_s", round(now - report["started_monotonic"], 3))
                             if now < next_sample:
@@ -265,7 +315,7 @@ class Worker:
                                 continue
                             used.add(digest)
                             record["unique_frames"] += 1
-                            next_sample = now + .45
+                            next_sample = now + .22
                             if queue.full():
                                 queue.get_nowait()
                                 report["frames_replaced"] += 1
@@ -303,6 +353,8 @@ class Worker:
         backends = (selected, "openvino" if selected == "cpu" else "cpu") if mode == "test" else (selected,)
         report["backends"] = {backend: {"samples": [], "crossings": []} for backend in backends}
         reader = None
+        empty_since = None
+        empty_frames = 0
         try:
             deadline = started + self.options["max_seconds"]
             queue = asyncio.Queue(maxsize=1)
@@ -320,6 +372,7 @@ class Worker:
                     crop = frame[int(top*h):int(bottom*h), int(left*w):int(right*w)]
                     report["frames"] += 1
                     outcome = None
+                    saw_vehicle = None
                     for backend in backends:
                         if backend not in self.models:
                             continue
@@ -334,6 +387,10 @@ class Worker:
                         sample["cpu_percent"] = round(sample["cpu_ms"] * 100 / max(sample["ms"], 0.1), 1)
                         stats["samples"].append(sample)
                         vehicles, plates = hits
+                        stats["vehicle_frames"] = stats.get("vehicle_frames", 0) + bool(vehicles)
+                        stats["detections"] = stats.get("detections", 0) + len(vehicles)
+                        if backend == selected:
+                            saw_vehicle = bool(vehicles)
                         elapsed = round(time.monotonic() - started, 3)
                         if plates:
                             stats.setdefault("first_match_s", elapsed)
@@ -353,6 +410,14 @@ class Worker:
                             })
                         if backend == selected and len(results) == 1:
                             outcome = results[0]
+                    if saw_vehicle:
+                        empty_since, empty_frames = None, 0
+                    elif saw_vehicle is False:
+                        empty_since = empty_since if empty_since is not None else time.monotonic()
+                        empty_frames += 1
+                        if empty_frames >= 6 and time.monotonic() - empty_since >= 4:
+                            report["result"] = "kein Fahrzeug im Einfahrtsbereich"
+                            return
                     if outcome and self.mode == mode:
                         plate, direction = outcome["plate"], outcome["direction"]
                         now = time.time()
@@ -371,7 +436,7 @@ class Worker:
                             history[plate] = now
                             self.save_arrivals()
                         return
-                    if report["frames"] >= 18:
+                    if report["frames"] >= 36:
                         return
         except TimeoutError:
             report["limit_reached"] = True
@@ -432,9 +497,36 @@ button{{padding:.65rem;margin:.25rem}}pre{{white-space:pre-wrap;overflow-wrap:an
 <h2>Letzte Analysen</h2><pre>{report}</pre>""")
 
     async def change(self, request):
-        form = await request.post()
+        form = await request.json() if request.content_type == "application/json" else await request.post()
+        if not isinstance(form, dict) and request.content_type == "application/json":
+            raise web.HTTPBadRequest()
         if not secrets.compare_digest(str(form.get("csrf", "")), self.csrf):
             raise web.HTTPForbidden()
+        if form.get("mode") == "rtsp_probe":
+            async with self.mode_lock:
+                if self.job and not self.job.done():
+                    raise web.HTTPConflict(text="Analyse läuft")
+                result = {}
+                async def probe():
+                    started = time.monotonic()
+                    seen = set()
+                    try:
+                        async with asyncio.timeout(12):
+                            async with aclosing(rtsp_frames(self.options["rtsp_url"], result)) as video:
+                                async for frame in video:
+                                    result.setdefault("first_frame_s", round(time.monotonic() - started, 3))
+                                    seen.add(hashlib.sha256(frame).digest())
+                                    if len(seen) >= 4:
+                                        break
+                    except TimeoutError:
+                        result["timeout"] = True
+                    except (ValueError, KeyError, OSError) as exc:
+                        result["error"] = type(exc).__name__
+                    result["unique_frames"] = len(seen)
+                self.job = asyncio.create_task(probe())
+                await self.job
+                self.next_stream_at = time.monotonic() + 4
+                return web.json_response(result)
         try:
             await self.set_mode(form.get("mode"))
         except ValueError as exc:
