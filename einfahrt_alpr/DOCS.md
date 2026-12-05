@@ -33,10 +33,13 @@ Home-Assistant-Entitäten. Die Oberfläche ist als Admin-Ingress konfiguriert.
 
 ## Fahrtest und Aktualisierung
 
-Zuerst ausfahren und danach einfahren. Im Testmodus werden keine Pushs
+Für den Test einmal in die Einfahrt fahren. Eine vorherige bestätigte Ausfahrt ist nicht erforderlich. Im Testmodus werden keine Pushs
 verschickt. Die Berichte zeigen Zeit bis zum Bild, Erkennungsdauer und
-Messwerte der beiden Backends auf denselben Frames. Eine fehlende Erkennung
-ändert den Anwesenheitszustand nicht. Produktionsbetrieb erfordert eine
+Messwerte der beiden Backends auf denselben Frames. Eine Bestätigung braucht eine Fahrzeugspur in Einfahrtrichtung und zwei eindeutige
+Kennzeichentreffer. Parkende und ausfahrende Fahrzeuge werden ignoriert. Für dasselbe
+Kennzeichen gilt standardmäßig eine Sperre von 180 Sekunden. Die App versucht
+höchstens einen erneuten Streamabruf, falls der erste weniger als drei
+unterschiedliche Einzelbilder liefert. Produktionsbetrieb erfordert eine
 eigene Freigabe in der Konfiguration und eine bewusste Auswahl in der
 Weboberfläche.
 

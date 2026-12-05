@@ -35,12 +35,8 @@ def parse_roi(text):
     return bounds
 
 
-def transition(current, direction):
-    if direction == "arrival":
-        return "present", current == "absent"
-    if direction == "departure":
-        return "absent", False
-    return current, False
+def arrival_due(last_arrival, now, cooldown):
+    return last_arrival is None or now - last_arrival >= cooldown
 
 
 def make_model(backend):

@@ -14,12 +14,12 @@ from pathlib import Path
 import secrets
 import time
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
 import cv2
 import numpy as np
 import psutil
 
-from engine import make_model, parse_plates, parse_roi, recognize, transition
+from engine import arrival_due, make_model, parse_plates, parse_roi, recognize
 from tracker import VehicleTracker
 
 LOG = logging.getLogger("einfahrt")
@@ -117,23 +117,28 @@ class Worker:
             self.reports = deque(maxlen=100)
         self.models = {}
         self.job = None
-        self.presence = {}
+        self.arrival_path = state_path.with_name("arrivals.json")
+        self.arrivals = {"test": {}, "production": {}}
+        self.next_stream_at = 0.0
         self.motion = None
         self.vehicle_event = None
         self.mode_lock = asyncio.Lock()
 
-    def load_presence(self):
+    def load_arrivals(self):
         try:
-            values = json.loads(self.state_path.read_text())
-            return {key: value for key, value in values.items()
-                    if key in self.plates and value in ("present", "absent")}
+            values = json.loads(self.arrival_path.read_text())
+            self.arrivals = {
+                mode: {k: v for k, v in values.get(mode, {}).items()
+                       if k in self.plates and isinstance(v, (int, float))}
+                for mode in ("test", "production")
+            }
         except (OSError, ValueError, AttributeError):
-            return {}
+            self.arrivals = {"test": {}, "production": {}}
 
-    def save_presence(self):
-        temp = self.state_path.with_suffix(".tmp")
-        temp.write_text(json.dumps(self.presence))
-        temp.replace(self.state_path)
+    def save_arrivals(self):
+        temp = self.arrival_path.with_suffix(".tmp")
+        temp.write_text(json.dumps(self.arrivals))
+        temp.replace(self.arrival_path)
 
     def close_models(self):
         for model in self.models.values():
@@ -157,7 +162,7 @@ class Worker:
             if mode != "off":
                 parse_roi(self.options["roi"])
                 self.plates = parse_plates(self.options["plates"])
-                self.presence = self.load_presence()
+                self.load_arrivals()
                 for key, pattern in (
                     ("motion_entity", r"binary_sensor\.[a-z0-9_]+"),
                     ("camera_entity", r"camera\.[a-z0-9_]+"),
@@ -219,10 +224,10 @@ class Worker:
                                     trigger = "ring_vehicle"
                                 self.vehicle_event = event
                 if trigger and self.mode != "off":
-                    if not self.job or self.job.done():
+                    if (not self.job or self.job.done()) and time.monotonic() >= self.next_stream_at:
                         self.job = asyncio.create_task(self.analyze(self.mode, trigger))
                     else:
-                        LOG.info("Weiteres Ring-Ereignis während laufender Analyse")
+                        LOG.info("Ring-Ereignis zusammengefasst")
             except (asyncio.CancelledError, KeyboardInterrupt):
                 raise
             except Exception as exc:
@@ -230,12 +235,65 @@ class Worker:
                 await asyncio.sleep(4)
             await asyncio.sleep(0.6)
 
+    async def read_stream(self, queue, report, deadline):
+        camera = self.options["camera_entity"]
+        used = set()
+        next_sample = 0.0
+        try:
+            for attempt in range(2):
+                if deadline - time.monotonic() < 4:
+                    break
+                record = {"attempt": attempt + 1, "unique_frames": 0}
+                report["streams"].append(record)
+                try:
+                    async with self.http.get(
+                        f"{BASE}/api/camera_proxy_stream/{camera}",
+                        timeout=ClientTimeout(sock_connect=4, sock_read=8),
+                    ) as response:
+                        record["http_status"] = response.status
+                        response.raise_for_status()
+                        if not response.headers.get("Content-Type", "").startswith("multipart/"):
+                            record["end"] = "unexpected_content_type"
+                            break
+                        async for jpeg in frames(response):
+                            now = time.monotonic()
+                            report.setdefault("first_frame_s", round(now - report["started_monotonic"], 3))
+                            if now < next_sample:
+                                continue
+                            digest = hashlib.sha256(jpeg).digest()
+                            if digest in used:
+                                continue
+                            used.add(digest)
+                            record["unique_frames"] += 1
+                            next_sample = now + .45
+                            if queue.full():
+                                queue.get_nowait()
+                                report["frames_replaced"] += 1
+                            queue.put_nowait(jpeg)
+                        record["end"] = "eof"
+                except TimeoutError:
+                    record["end"] = "read_timeout"
+                except ClientError as exc:
+                    record["end"] = type(exc).__name__
+                    if getattr(exc, "status", 0) in (401, 403, 404):
+                        break
+                # One provisional reconnect only when the stream yielded almost no data.
+                if len(used) >= 3 or attempt == 1:
+                    break
+                await asyncio.sleep(.8)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            report["stream_error"] = type(exc).__name__
+        await queue.put(None)
+
     async def analyze(self, mode, trigger="ring_motion"):
         started = time.monotonic()
         system_start = psutil.cpu_times()
         report = {"time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                   "mode": mode, "trigger": trigger, "frames": 0,
-                  "backends": {}, "result": "keine bestätigte Fahrt"}
+                  "backends": {}, "result": "keine bestätigte Ankunft",
+                  "streams": [], "frames_replaced": 0, "started_monotonic": started}
         tracking = {
             k: VehicleTracker(self.options["direction_axis"], self.options["boundary"],
                               self.options["margin"], self.options["inside"])
@@ -244,85 +302,77 @@ class Worker:
         selected = self.options["backend"]
         backends = (selected, "openvino" if selected == "cpu" else "cpu") if mode == "test" else (selected,)
         report["backends"] = {backend: {"samples": [], "crossings": []} for backend in backends}
+        reader = None
         try:
             deadline = started + self.options["max_seconds"]
+            queue = asyncio.Queue(maxsize=1)
+            reader = asyncio.create_task(self.read_stream(queue, report, deadline))
             async with asyncio.timeout_at(deadline):
-                camera_entity = self.options["camera_entity"]
-                async with self.http.get(f"{BASE}/api/camera_proxy_stream/{camera_entity}",
-                                         timeout=ClientTimeout(sock_connect=4, sock_read=6)) as response:
-                    response.raise_for_status()
-                    if not response.headers.get("Content-Type", "").startswith("multipart/"):
-                        raise ValueError("unexpected stream response")
-                    used = set()
-                    next_frame = 0.0
-                    async for jpeg in frames(response):
-                        if self.mode != mode:
-                            report["result"] = "abgebrochen"
-                            return
-                        now = time.monotonic()
-                        report.setdefault("first_frame_s", round(now - started, 3))
-                        stamp = hashlib.sha256(jpeg).digest()
-                        if now < next_frame or stamp in used:
+                while (jpeg := await queue.get()) is not None:
+                    if self.mode != mode:
+                        report["result"] = "abgebrochen"
+                        return
+                    frame = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+                    if frame is None:
+                        continue
+                    h, w = frame.shape[:2]
+                    left, top, right, bottom = parse_roi(self.options["roi"])
+                    crop = frame[int(top*h):int(bottom*h), int(left*w):int(right*w)]
+                    report["frames"] += 1
+                    outcome = None
+                    for backend in backends:
+                        if backend not in self.models:
                             continue
-                        used.add(stamp)
-                        next_frame = now + 0.65
-                        frame = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
-                        if frame is None:
+                        stats = report["backends"][backend]
+                        report["pending_backend"] = backend
+                        hits, sample = await self.models[backend].predict(crop, deadline)
+                        del report["pending_backend"]
+                        if hits == "error":
+                            self.models.pop(backend).close()
+                            stats["error"] = sample
                             continue
-                        h, w = frame.shape[:2]
-                        left, top, right, bottom = parse_roi(self.options["roi"])
-                        crop = frame[int(top*h):int(bottom*h), int(left*w):int(right*w)]
-                        report["frames"] += 1
-                        outcome = None
-                        for backend in backends:
-                            if backend not in self.models:
-                                continue
-                            stats = report["backends"][backend]
-                            report["pending_backend"] = backend
-                            hits, sample = await self.models[backend].predict(crop, deadline)
-                            del report["pending_backend"]
-                            if hits == "error":
-                                self.models.pop(backend).close()
-                                stats["error"] = sample
-                                continue
-                            sample["cpu_percent"] = round(sample["cpu_ms"] * 100 / max(sample["ms"], 0.1), 1)
-                            stats["samples"].append(sample)
-                            vehicles, plates = hits
-                            elapsed = round(time.monotonic() - started, 3)
-                            if plates:
-                                stats.setdefault("first_match_s", elapsed)
-                            results = tracking[backend].step(vehicles, plates, elapsed)
-                            for result in results:
-                                perspective = self.options.get("size_evidence", "uncalibrated")
-                                change = result["area_change_pct"]
-                                if perspective == "uncalibrated":
-                                    result["size_indication"] = "unkalibriert"
-                                elif abs(change) < 10:
-                                    result["size_indication"] = "neutral"
-                                else:
-                                    grows = (perspective == "grows_inbound") == (result["direction"] == "arrival")
-                                    result["size_indication"] = "stützt Spur" if (change > 0) == grows else "abweichend"
-                                stats["crossings"].append({
-                                    **result, "plate": self.plates[result["plate"]], "seconds": elapsed,
-                                })
-                            if backend == selected and len(results) == 1:
-                                outcome = results[0]
-                        if outcome and self.mode == mode:
-                            plate, direction = outcome["plate"], outcome["direction"]
-                            old = self.presence.get(plate, "unknown")
-                            new, notify = transition(old, direction)
-                            self.presence[plate] = new
-                            self.save_presence()
-                            report.update(result=direction, vehicle=self.plates[plate], before=old, after=new,
-                                          crossing_s=round(time.monotonic() - started, 3),
-                                          confidence={k: outcome[k] for k in
-                                                      ("ocr_min", "ocr_frames", "vehicle_frames", "area_change_pct", "line_displacement", "size_indication")})
-                            if notify and mode == "production":
+                        sample["cpu_percent"] = round(sample["cpu_ms"] * 100 / max(sample["ms"], 0.1), 1)
+                        stats["samples"].append(sample)
+                        vehicles, plates = hits
+                        elapsed = round(time.monotonic() - started, 3)
+                        if plates:
+                            stats.setdefault("first_match_s", elapsed)
+                        results = tracking[backend].step(vehicles, plates, elapsed)
+                        for result in results:
+                            perspective = self.options.get("size_evidence", "uncalibrated")
+                            change = result["area_change_pct"]
+                            if perspective == "uncalibrated":
+                                result["size_indication"] = "unkalibriert"
+                            elif abs(change) < 10:
+                                result["size_indication"] = "neutral"
+                            else:
+                                grows = (perspective == "grows_inbound") == (result["direction"] == "arrival")
+                                result["size_indication"] = "stützt Spur" if (change > 0) == grows else "abweichend"
+                            stats["crossings"].append({
+                                **result, "plate": self.plates[result["plate"]], "seconds": elapsed,
+                            })
+                        if backend == selected and len(results) == 1:
+                            outcome = results[0]
+                    if outcome and self.mode == mode:
+                        plate, direction = outcome["plate"], outcome["direction"]
+                        now = time.time()
+                        history = self.arrivals[mode]
+                        cooldown = self.options.get("arrival_cooldown_seconds", 180)
+                        due = arrival_due(history.get(plate), now, cooldown)
+                        report.update(result="arrival" if due else "duplicate",
+                                      vehicle=self.plates[plate],
+                                      crossing_s=round(time.monotonic() - started, 3),
+                                      confidence={k: outcome[k] for k in
+                                                  ("ocr_min", "ocr_frames", "vehicle_frames", "area_change_pct", "line_displacement", "size_indication")})
+                        if due:
+                            if mode == "production":
                                 await self.notify(plate)
                                 report["push"] = "von Home Assistant angenommen"
-                            return
-                        if report["frames"] >= 18:
-                            return
+                            history[plate] = now
+                            self.save_arrivals()
+                        return
+                    if report["frames"] >= 18:
+                        return
         except TimeoutError:
             report["limit_reached"] = True
             if report.get("pending_backend") in self.models:
@@ -333,6 +383,11 @@ class Worker:
             if hasattr(exc, "status"):
                 report["http_status"] = exc.status
         finally:
+            if reader is not None:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+            self.next_stream_at = time.monotonic() + 4
+            report.pop("started_monotonic", None)
             report["duration_s"] = round(time.monotonic() - started, 3)
             system_end = psutil.cpu_times()
             total_change = sum(system_end) - sum(system_start)

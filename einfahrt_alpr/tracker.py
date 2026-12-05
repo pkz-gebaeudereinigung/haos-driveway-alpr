@@ -22,6 +22,7 @@ def overlap(a, b):
 class Track:
     box: tuple
     frame: int
+    seen_at: float
     observations: list = field(default_factory=list)
     reads: dict = field(default_factory=dict)
     emitted: bool = False
@@ -38,7 +39,7 @@ class VehicleTracker:
 
     def step(self, vehicles, plates, now):
         self.frame += 1
-        self.tracks = [t for t in self.tracks if self.frame - t.frame <= 2]
+        self.tracks = [t for t in self.tracks if self.frame - t.frame <= 2 and now - t.seen_at <= 1.8]
         pairs = {}
         for i, t in enumerate(self.tracks):
             for j, b in enumerate(vehicles):
@@ -60,9 +61,9 @@ class VehicleTracker:
                 if track.frame == self.frame:
                     continue
             else:
-                track = Track(box, self.frame)
+                track = Track(box, self.frame, now)
                 self.tracks.append(track)
-            track.box, track.frame = box, self.frame
+            track.box, track.frame, track.seen_at = box, self.frame, now
             track.observations.append((anchor(box)[self.axis], area(box)))
             active.append(track)
 
@@ -92,12 +93,15 @@ class VehicleTracker:
             movements = [sign * (b[0] - a[0]) for a, b in zip(series, series[1:])]
             if sum(d >= -.02 for d in movements) / len(movements) < .75:
                 continue
+            if sides[-1][1] != self.inside:
+                t.emitted = True
+                continue
             start_size = median(s for _, s in series[:2])
             end_size = median(s for _, s in series[-2:])
             area_change = 100 * (end_size / start_size - 1)
             t.emitted = True
             results.append({
-                "plate": plate, "direction": "arrival" if sides[-1][1] == self.inside else "departure",
+                "plate": plate, "direction": "arrival",
                 "ocr_min": round(min(r[1] for r in reads), 3),
                 "ocr_frames": len(reads), "vehicle_frames": len(t.observations),
                 "first_match_s": reads[0][2], "area_change_pct": round(area_change, 1),

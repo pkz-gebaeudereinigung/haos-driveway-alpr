@@ -1,6 +1,6 @@
 import unittest
 
-from engine import parse_plates, normalize, parse_roi, transition
+from engine import parse_plates, normalize, parse_roi, arrival_due
 from tracker import VehicleTracker
 
 
@@ -24,9 +24,12 @@ class RecognitionRules(unittest.TestCase):
             for i, x in enumerate((.21, .29, .40, .52, .60)):
                 boxes = [(x-.15, .2, x+.15, .8)]
                 plates = {"XXDEMO10": (x, .5, .92)} if i < 2 else {}
-                result = tracker.step(boxes, plates, i)
-            self.assertEqual(result[0]["direction"], expected)
-            self.assertEqual(result[0]["ocr_frames"], 2)
+                result = tracker.step(boxes, plates, i * .45)
+            if expected == "arrival":
+                self.assertEqual(result[0]["direction"], expected)
+                self.assertEqual(result[0]["ocr_frames"], 2)
+            else:
+                self.assertFalse(result)
 
     def test_no_crossing_or_mismatched_plate(self):
         t = VehicleTracker("x", .5, .08, "high")
@@ -36,12 +39,10 @@ class RecognitionRules(unittest.TestCase):
         for i, x in enumerate((.21,.29,.4,.52,.6)):
             self.assertFalse(t.step([(x-.15,.2,x+.15,.8)], {"XXDEMO10": (x,.95,.95)}, i))
 
-    def test_arrival_dedup_and_errors(self):
-        self.assertEqual(transition("unknown", "arrival"), ("present", False))
-        self.assertEqual(transition("absent", "arrival"), ("present", True))
-        self.assertEqual(transition("present", "arrival"), ("present", False))
-        self.assertEqual(transition("present", "not_read"), ("present", False))
-        self.assertEqual(transition("present", "departure"), ("absent", False))
+    def test_arrival_dedup(self):
+        self.assertTrue(arrival_due(None, 1000, 180))
+        self.assertFalse(arrival_due(1000, 1179, 180))
+        self.assertTrue(arrival_due(1000, 1180, 180))
 
 
 if __name__ == "__main__":
