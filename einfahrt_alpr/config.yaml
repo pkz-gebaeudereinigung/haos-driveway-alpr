@@ -1,5 +1,5 @@
 name: Einfahrt ALPR
-version: "0.2.5"
+version: "0.2.6"
 slug: einfahrt_alpr
 description: Ereignisgesteuerte lokale Kennzeichenerkennung mit Fahrtest
 arch: [amd64]

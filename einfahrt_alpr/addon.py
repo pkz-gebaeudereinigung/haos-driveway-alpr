@@ -217,16 +217,7 @@ class Worker:
                 selected = self.options["backend"]
                 backends = ("cpu", "openvino") if mode == "test" else (selected,)
                 for backend in backends:
-                    inference = Inference(backend, tuple(self.plates))
-                    try:
-                        status, reason = await inference.receive(time.monotonic() + 40)
-                        if status != "ready":
-                            raise ValueError(reason)
-                    except (TimeoutError, EOFError, ValueError):
-                        inference.close()
-                        self.reports.appendleft({"backend": backend, "error": "Backend konnte nicht geladen werden"})
-                    else:
-                        self.models[backend] = inference
+                    await self.load_backend(backend)
                 if selected not in self.models:
                     self.close_models()
                     raise ValueError("Gewähltes Backend konnte nicht geladen werden")
@@ -234,12 +225,43 @@ class Worker:
             self.vehicle_event = None
             self.mode = mode
 
+    async def load_backend(self, backend):
+        inference = Inference(backend, tuple(self.plates))
+        try:
+            status, reason = await inference.receive(time.monotonic() + 40)
+            if status != "ready":
+                raise ValueError(reason)
+        except (TimeoutError, EOFError, OSError, ValueError):
+            inference.close()
+            LOG.warning("Erkennungsbackend %s konnte nicht geladen werden", backend)
+            return False
+        except asyncio.CancelledError:
+            inference.close()
+            raise
+        self.models[backend] = inference
+        return True
+
+    async def recover_backends(self):
+        async with self.mode_lock:
+            if self.mode == "off" or (self.job and not self.job.done()):
+                return True
+            selected = self.options["backend"]
+            if selected in self.models:
+                return True
+            if await self.load_backend(selected):
+                LOG.info("Erkennungsbackend %s nach Abbruch wieder bereit", selected)
+                return True
+            return False
+
     async def watch(self):
         while True:
             if self.mode == "off":
                 await asyncio.sleep(.6)
                 continue
             try:
+                if not await self.recover_backends():
+                    await asyncio.sleep(10)
+                    continue
                 motion_entity = self.options["motion_entity"]
                 async with self.http.get(f"{BASE}/api/states/{motion_entity}", timeout=ClientTimeout(total=4)) as r:
                     r.raise_for_status()
@@ -457,8 +479,10 @@ class Worker:
         except TimeoutError:
             report["limit_reached"] = True
             if report.get("pending_backend") in self.models:
-                self.models.pop(report["pending_backend"]).close()
-                self.mode = "off"
+                backend = report.pop("pending_backend")
+                self.models.pop(backend).close()
+                report["backend_recovery"] = backend
+                LOG.warning("Zeitlimit bei %s erreicht, Backend wird neu geladen", backend)
         except Exception as exc:
             report["error"] = type(exc).__name__
             if hasattr(exc, "status"):
