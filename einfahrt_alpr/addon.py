@@ -18,7 +18,6 @@ from urllib.parse import urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 import cv2
-from imageio_ffmpeg import get_ffmpeg_exe
 import numpy as np
 import psutil
 
@@ -117,7 +116,7 @@ async def rtsp_frames(url, record):
     validate_rtsp(url)
     env = {k: v for k, v in os.environ.items() if k != "SUPERVISOR_TOKEN"}
     process = await asyncio.create_subprocess_exec(
-        get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin",
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
         "-rtsp_transport", "tcp", "-timeout", "6500000", "-analyzeduration", "700000",
         "-probesize", "131072", "-threads", "1", "-i", url, "-map", "0:v:0",
         "-an", "-sn", "-dn", "-vf", "fps=4", "-threads", "1",
