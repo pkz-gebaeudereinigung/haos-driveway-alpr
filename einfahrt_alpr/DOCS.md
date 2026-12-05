@@ -39,9 +39,10 @@ Messwerte der beiden Backends auf denselben Frames. Eine Bestätigung braucht ei
 Kennzeichentreffer. Parkende und ausfahrende Fahrzeuge werden ignoriert. Für dasselbe
 Kennzeichen gilt standardmäßig eine Sperre von 180 Sekunden. Die App versucht
 höchstens einen erneuten Streamabruf, falls der erste weniger als drei
-unterschiedliche Einzelbilder liefert. Produktionsbetrieb erfordert eine
-eigene Freigabe in der Konfiguration und eine bewusste Auswahl in der
-Weboberfläche.
+unterschiedliche Einzelbilder liefert. Produktionsbetrieb erfordert die separate Freigabe `production_allowed`.
+Anschließend kann der Modus in der Weboberfläche aktiviert oder mit
+`production_on_start` ausdrücklich für den App-Start gewählt werden.
+Beide Produktivoptionen sind im Auslieferungszustand ausgeschaltet.
 
 Updates erscheinen im App-Store nach Veröffentlichung einer neuen
 `version` in diesem Repository. Beim Entfernen zuerst die App stoppen,

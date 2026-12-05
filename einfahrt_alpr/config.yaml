@@ -1,5 +1,5 @@
 name: Einfahrt ALPR
-version: "0.2.1"
+version: "0.2.2"
 slug: einfahrt_alpr
 description: Ereignisgesteuerte lokale Kennzeichenerkennung mit Fahrtest
 arch: [amd64]
@@ -28,6 +28,7 @@ options:
   max_seconds: 18
   arrival_cooldown_seconds: 180
   production_allowed: false
+  production_on_start: false
   backend: cpu
 schema:
   test_on_start: bool
@@ -47,4 +48,5 @@ schema:
   max_seconds: int(8,30)
   arrival_cooldown_seconds: int(30,1800)
   production_allowed: bool
+  production_on_start: bool
   backend: list(cpu|openvino)

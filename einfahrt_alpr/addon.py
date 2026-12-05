@@ -467,11 +467,15 @@ async def main():
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", 8090).start()
-        if options.get("test_on_start", True):
+        startup_mode = (
+            "production" if options.get("production_allowed") and options.get("production_on_start")
+            else "test" if options.get("test_on_start", True) else "off"
+        )
+        if startup_mode != "off":
             try:
-                await worker.set_mode("test")
+                await worker.set_mode(startup_mode)
             except ValueError as exc:
-                LOG.info("Testmodus wartet auf lokale Konfiguration: %s", exc)
+                LOG.info("Startmodus wartet auf lokale Konfiguration: %s", exc)
         await worker.watch()
 
 
