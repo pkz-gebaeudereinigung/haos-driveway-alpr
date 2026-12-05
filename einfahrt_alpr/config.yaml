@@ -1,0 +1,48 @@
+name: Einfahrt ALPR
+version: "0.2.0"
+slug: einfahrt_alpr
+description: Ereignisgesteuerte lokale Kennzeichenerkennung mit Fahrtest
+arch: [amd64]
+startup: application
+boot: manual
+init: false
+homeassistant_api: true
+ingress: true
+ingress_port: 8090
+panel_icon: mdi:car-search
+panel_admin: true
+options:
+  test_on_start: true
+  camera_entity: ""
+  motion_entity: ""
+  notify_service: ""
+  plates: []
+  timezone: UTC
+  roi: ""
+  vehicle_event_entity: ""
+  direction_axis: y
+  inside: high
+  size_evidence: uncalibrated
+  boundary: 0.5
+  margin: 0.08
+  max_seconds: 18
+  production_allowed: false
+  backend: cpu
+schema:
+  test_on_start: bool
+  camera_entity: str
+  motion_entity: str
+  notify_service: str
+  plates:
+    - str
+  timezone: str
+  roi: str
+  vehicle_event_entity: str
+  direction_axis: list(x|y)
+  inside: list(low|high)
+  size_evidence: list(uncalibrated|grows_inbound|shrinks_inbound)
+  boundary: float(0.1,0.9)
+  margin: float(0.02,0.15)
+  max_seconds: int(8,30)
+  production_allowed: bool
+  backend: list(cpu|openvino)

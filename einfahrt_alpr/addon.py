@@ -1,0 +1,424 @@
+"""HAOS worker and administrator-only Supervisor ingress."""
+import asyncio
+from collections import deque
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+import hashlib
+import html
+import json
+import logging
+import multiprocessing
+import os
+import re
+from pathlib import Path
+import secrets
+import time
+
+from aiohttp import ClientSession, ClientTimeout, web
+import cv2
+import numpy as np
+import psutil
+
+from engine import make_model, parse_plates, parse_roi, recognize, transition
+from tracker import VehicleTracker
+
+LOG = logging.getLogger("einfahrt")
+BASE = "http://supervisor/core"
+PROCESS = psutil.Process()
+MAX_FRAME = 8 * 1024 * 1024
+INGRESS_PROXY = "172.30.32.2"
+
+
+def inference_process(conn, backend, plates):
+    os.environ.pop("SUPERVISOR_TOKEN", None)
+    cv2.setNumThreads(1)
+    try:
+        model = make_model(backend)
+        conn.send(("ready", None))
+        while True:
+            crop = conn.recv()
+            start = time.perf_counter()
+            cpu = time.process_time()
+            hits = recognize(model, crop, plates)
+            conn.send((hits, {"ms": round((time.perf_counter() - start) * 1000, 1),
+                              "cpu_ms": round((time.process_time() - cpu) * 1000, 1),
+                              "rss_mib": round(PROCESS.memory_info().rss / 1024**2, 1)}))
+    except EOFError:
+        pass
+    except Exception as exc:
+        conn.send(("error", type(exc).__name__))
+    finally:
+        conn.close()
+
+
+class Inference:
+    def __init__(self, backend, plates):
+        ctx = multiprocessing.get_context("spawn")
+        self.conn, child = ctx.Pipe()
+        self.process = ctx.Process(target=inference_process, args=(child, backend, plates), daemon=True)
+        self.process.start()
+        child.close()
+
+    def close(self):
+        self.conn.close()
+        if self.process.is_alive():
+            self.process.terminate()
+        self.process.join(2)
+        if self.process.is_alive():
+            self.process.kill()
+            self.process.join()
+
+    async def receive(self, deadline):
+        while not self.conn.poll():
+            if not self.process.is_alive() or time.monotonic() >= deadline:
+                raise TimeoutError("Inference worker timeout")
+            await asyncio.sleep(.01)
+        return self.conn.recv()
+
+    async def predict(self, crop, deadline):
+        await asyncio.to_thread(self.conn.send, crop)
+        return await self.receive(deadline)
+
+
+
+async def frames(response):
+    buffer = bytearray()
+    async for chunk in response.content.iter_chunked(64 * 1024):
+        buffer.extend(chunk)
+        while True:
+            start = buffer.find(b"\xff\xd8\xff")
+            end = buffer.find(b"\xff\xd9", start + 3) if start >= 0 else -1
+            if end < 0:
+                if start > 0:
+                    del buffer[:start]
+                if len(buffer) > MAX_FRAME:
+                    raise ValueError("MJPEG frame limit")
+                break
+            if end - start > MAX_FRAME:
+                raise ValueError("MJPEG frame limit")
+            frame = bytes(buffer[start:end + 2])
+            del buffer[:end + 2]
+            yield frame
+
+
+class Worker:
+    def __init__(self, options, session, state_path):
+        self.options = options
+        self.plates = {}
+        self.http = session
+        self.state_path = state_path
+        self.mode = "off"
+        self.csrf = secrets.token_urlsafe(24)
+        self.report_path = state_path.with_name("test-reports.json")
+        try:
+            records = json.loads(self.report_path.read_text())
+            self.reports = deque(records[:100] if isinstance(records, list) else [], maxlen=100)
+        except (OSError, ValueError):
+            self.reports = deque(maxlen=100)
+        self.models = {}
+        self.job = None
+        self.presence = {}
+        self.motion = None
+        self.vehicle_event = None
+        self.mode_lock = asyncio.Lock()
+
+    def load_presence(self):
+        try:
+            values = json.loads(self.state_path.read_text())
+            return {key: value for key, value in values.items()
+                    if key in self.plates and value in ("present", "absent")}
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    def save_presence(self):
+        temp = self.state_path.with_suffix(".tmp")
+        temp.write_text(json.dumps(self.presence))
+        temp.replace(self.state_path)
+
+    def close_models(self):
+        for model in self.models.values():
+            model.close()
+        self.models.clear()
+
+    async def set_mode(self, mode):
+        async with self.mode_lock:
+            if mode not in ("off", "test", "production"):
+                raise ValueError("Unbekannter Modus")
+            if mode == "production" and not self.options["production_allowed"]:
+                raise ValueError("Produktivmodus ist gesperrt")
+            if self.job and not self.job.done():
+                if mode != "off":
+                    raise ValueError("Bildauswertung läuft noch")
+                self.mode = "off"
+                self.job.cancel()
+                await asyncio.gather(self.job, return_exceptions=True)
+            self.mode = "off"
+            self.close_models()
+            if mode != "off":
+                parse_roi(self.options["roi"])
+                self.plates = parse_plates(self.options["plates"])
+                self.presence = self.load_presence()
+                for key, pattern in (
+                    ("motion_entity", r"binary_sensor\.[a-z0-9_]+"),
+                    ("camera_entity", r"camera\.[a-z0-9_]+"),
+                ):
+                    if not re.fullmatch(pattern, self.options[key]):
+                        raise ValueError(f"{key} lokal konfigurieren")
+                if mode == "production" and not re.fullmatch(r"notify\.[a-z0-9_]+", self.options["notify_service"]):
+                    raise ValueError("notify_service lokal konfigurieren")
+                try:
+                    ZoneInfo(self.options["timezone"])
+                except (ValueError, KeyError):
+                    raise ValueError("timezone muss eine gültige IANA-Zeitzone sein") from None
+                if self.options["boundary"] + self.options["margin"] >= 1 or self.options["boundary"] <= self.options["margin"]:
+                    raise ValueError("Richtungslinie liegt zu nah am Rand")
+                selected = self.options["backend"]
+                backends = ("cpu", "openvino") if mode == "test" else (selected,)
+                for backend in backends:
+                    inference = Inference(backend, tuple(self.plates))
+                    try:
+                        status, reason = await inference.receive(time.monotonic() + 40)
+                        if status != "ready":
+                            raise ValueError(reason)
+                    except (TimeoutError, EOFError, ValueError):
+                        inference.close()
+                        self.reports.appendleft({"backend": backend, "error": "Backend konnte nicht geladen werden"})
+                    else:
+                        self.models[backend] = inference
+                if selected not in self.models:
+                    self.close_models()
+                    raise ValueError("Gewähltes Backend konnte nicht geladen werden")
+            self.motion = None
+            self.vehicle_event = None
+            self.mode = mode
+
+    async def watch(self):
+        while True:
+            if self.mode == "off":
+                await asyncio.sleep(.6)
+                continue
+            try:
+                motion_entity = self.options["motion_entity"]
+                async with self.http.get(f"{BASE}/api/states/{motion_entity}", timeout=ClientTimeout(total=4)) as r:
+                    r.raise_for_status()
+                    payload = await r.json()
+                stamp = payload["attributes"].get("lastMotionTime")
+                motion = (stamp, payload["state"])
+                old = self.motion
+                self.motion = motion
+                changed = old and ((stamp and stamp != old[0]) or
+                                   (motion[1] == "on" and old[1] == "off"))
+                trigger = "ring_motion" if changed and payload["state"] not in ("unavailable", "unknown") else None
+                entity = self.options.get("vehicle_event_entity", "")
+                if entity and self.mode != "off":
+                    async with self.http.get(f"{BASE}/api/states/{entity}", timeout=ClientTimeout(total=2)) as r:
+                        if r.status == 200:
+                            event = (await r.json())["state"]
+                            if event not in ("unknown", "unavailable"):
+                                if self.vehicle_event and event != self.vehicle_event:
+                                    trigger = "ring_vehicle"
+                                self.vehicle_event = event
+                if trigger and self.mode != "off":
+                    if not self.job or self.job.done():
+                        self.job = asyncio.create_task(self.analyze(self.mode, trigger))
+                    else:
+                        LOG.info("Weiteres Ring-Ereignis während laufender Analyse")
+            except (asyncio.CancelledError, KeyboardInterrupt):
+                raise
+            except Exception as exc:
+                LOG.warning("Ring-Zustand nicht lesbar (%s)", type(exc).__name__)
+                await asyncio.sleep(4)
+            await asyncio.sleep(0.6)
+
+    async def analyze(self, mode, trigger="ring_motion"):
+        started = time.monotonic()
+        system_start = psutil.cpu_times()
+        report = {"time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                  "mode": mode, "trigger": trigger, "frames": 0,
+                  "backends": {}, "result": "keine bestätigte Fahrt"}
+        tracking = {
+            k: VehicleTracker(self.options["direction_axis"], self.options["boundary"],
+                              self.options["margin"], self.options["inside"])
+            for k in ("cpu", "openvino")
+        }
+        selected = self.options["backend"]
+        backends = (selected, "openvino" if selected == "cpu" else "cpu") if mode == "test" else (selected,)
+        report["backends"] = {backend: {"samples": [], "crossings": []} for backend in backends}
+        try:
+            deadline = started + self.options["max_seconds"]
+            async with asyncio.timeout_at(deadline):
+                camera_entity = self.options["camera_entity"]
+                async with self.http.get(f"{BASE}/api/camera_proxy_stream/{camera_entity}",
+                                         timeout=ClientTimeout(sock_connect=4, sock_read=6)) as response:
+                    response.raise_for_status()
+                    if not response.headers.get("Content-Type", "").startswith("multipart/"):
+                        raise ValueError("unexpected stream response")
+                    used = set()
+                    next_frame = 0.0
+                    async for jpeg in frames(response):
+                        if self.mode != mode:
+                            report["result"] = "abgebrochen"
+                            return
+                        now = time.monotonic()
+                        report.setdefault("first_frame_s", round(now - started, 3))
+                        stamp = hashlib.sha256(jpeg).digest()
+                        if now < next_frame or stamp in used:
+                            continue
+                        used.add(stamp)
+                        next_frame = now + 0.65
+                        frame = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+                        if frame is None:
+                            continue
+                        h, w = frame.shape[:2]
+                        left, top, right, bottom = parse_roi(self.options["roi"])
+                        crop = frame[int(top*h):int(bottom*h), int(left*w):int(right*w)]
+                        report["frames"] += 1
+                        outcome = None
+                        for backend in backends:
+                            if backend not in self.models:
+                                continue
+                            stats = report["backends"][backend]
+                            report["pending_backend"] = backend
+                            hits, sample = await self.models[backend].predict(crop, deadline)
+                            del report["pending_backend"]
+                            if hits == "error":
+                                self.models.pop(backend).close()
+                                stats["error"] = sample
+                                continue
+                            sample["cpu_percent"] = round(sample["cpu_ms"] * 100 / max(sample["ms"], 0.1), 1)
+                            stats["samples"].append(sample)
+                            vehicles, plates = hits
+                            elapsed = round(time.monotonic() - started, 3)
+                            if plates:
+                                stats.setdefault("first_match_s", elapsed)
+                            results = tracking[backend].step(vehicles, plates, elapsed)
+                            for result in results:
+                                perspective = self.options.get("size_evidence", "uncalibrated")
+                                change = result["area_change_pct"]
+                                if perspective == "uncalibrated":
+                                    result["size_indication"] = "unkalibriert"
+                                elif abs(change) < 10:
+                                    result["size_indication"] = "neutral"
+                                else:
+                                    grows = (perspective == "grows_inbound") == (result["direction"] == "arrival")
+                                    result["size_indication"] = "stützt Spur" if (change > 0) == grows else "abweichend"
+                                stats["crossings"].append({
+                                    **result, "plate": self.plates[result["plate"]], "seconds": elapsed,
+                                })
+                            if backend == selected and len(results) == 1:
+                                outcome = results[0]
+                        if outcome and self.mode == mode:
+                            plate, direction = outcome["plate"], outcome["direction"]
+                            old = self.presence.get(plate, "unknown")
+                            new, notify = transition(old, direction)
+                            self.presence[plate] = new
+                            self.save_presence()
+                            report.update(result=direction, vehicle=self.plates[plate], before=old, after=new,
+                                          crossing_s=round(time.monotonic() - started, 3),
+                                          confidence={k: outcome[k] for k in
+                                                      ("ocr_min", "ocr_frames", "vehicle_frames", "area_change_pct", "line_displacement", "size_indication")})
+                            if notify and mode == "production":
+                                await self.notify(plate)
+                                report["push"] = "von Home Assistant angenommen"
+                            return
+                        if report["frames"] >= 18:
+                            return
+        except TimeoutError:
+            report["limit_reached"] = True
+            if report.get("pending_backend") in self.models:
+                self.models.pop(report["pending_backend"]).close()
+                self.mode = "off"
+        except Exception as exc:
+            report["error"] = type(exc).__name__
+            if hasattr(exc, "status"):
+                report["http_status"] = exc.status
+        finally:
+            report["duration_s"] = round(time.monotonic() - started, 3)
+            system_end = psutil.cpu_times()
+            total_change = sum(system_end) - sum(system_start)
+            if total_change > 0:
+                inactive_change = (system_end.idle + system_end.iowait
+                                   - system_start.idle - system_start.iowait)
+                report["system_cpu_percent"] = round(100 * (1 - inactive_change / total_change), 1)
+            report["system_available_ram_mib"] = round(psutil.virtual_memory().available / 1024**2)
+            self.reports.appendleft(report)
+            if mode == "test":
+                try:
+                    draft = self.report_path.with_suffix(".tmp")
+                    draft.write_text(json.dumps(list(self.reports), ensure_ascii=False))
+                    draft.replace(self.report_path)
+                except OSError:
+                    LOG.warning("Fahrtestbericht konnte nicht gespeichert werden")
+            LOG.info("Fahrtest: %s", json.dumps(report, ensure_ascii=False))
+
+    async def notify(self, plate):
+        stamp = datetime.now(ZoneInfo(self.options["timezone"])).strftime("%d.%m.%Y um %H:%M:%S")
+        data = {"title": "🚘 Fahrzeug angekommen",
+                "message": f"Kennzeichen: {self.plates[plate]}\nIn der Einfahrt erkannt.\n{stamp}"}
+        service = self.options["notify_service"].split(".", 1)[1]
+        async with self.http.post(f"{BASE}/api/services/notify/{service}",
+                                  json=data, timeout=ClientTimeout(total=5)) as r:
+            r.raise_for_status()
+
+    async def index(self, request):
+        statuses = {"off": "Aus", "test": "Testmodus", "production": "Produktiv"}
+        buttons = [("off", "Ausschalten"), ("test", "Fahrtest starten")]
+        if self.options["production_allowed"]:
+            buttons.append(("production", "Produktiv aktivieren"))
+        controls = "".join(f'<button name="mode" value="{key}">{label}</button>' for key, label in buttons)
+        report = html.escape(json.dumps(list(self.reports), ensure_ascii=False, indent=2))
+        return web.Response(content_type="text/html", text=f"""<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Einfahrt · Kennzeichenerkennung</title>
+<style>body{{font:16px system-ui;max-width:56rem;margin:2rem auto;padding:0 1rem}}
+button{{padding:.65rem;margin:.25rem}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}</style>
+<h1>Einfahrt · Kennzeichenerkennung</h1><p>Status: <strong>{statuses[self.mode]}</strong></p>
+<form method="post"><input type="hidden" name="csrf" value="{self.csrf}">{controls}</form>
+<h2>Letzte Analysen</h2><pre>{report}</pre>""")
+
+    async def change(self, request):
+        form = await request.post()
+        if not secrets.compare_digest(str(form.get("csrf", "")), self.csrf):
+            raise web.HTTPForbidden()
+        try:
+            await self.set_mode(form.get("mode"))
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from None
+        return await self.index(request)
+
+
+async def main():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    os.umask(0o077)
+    cv2.setNumThreads(1)
+    os.environ["ORT_DISABLE_TELEMETRY_EVENTS"] = "1"
+    options = json.loads(Path("/data/options.json").read_text())
+    event = options.get("vehicle_event_entity", "")
+    if event and not re.fullmatch(r"event\.[a-z0-9_]+", event):
+        raise SystemExit("vehicle_event_entity muss eine Home-Assistant-Ereignisentität sein")
+    async with ClientSession(headers={"Authorization": "Bearer " + os.environ["SUPERVISOR_TOKEN"]}) as http:
+        worker = Worker(options, http, Path("/data/presence.json"))
+        @web.middleware
+        async def ingress_only(request, handler):
+            if request.remote != INGRESS_PROXY:
+                raise web.HTTPForbidden()
+            response = await handler(request)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+
+        app = web.Application(client_max_size=4096, middlewares=[ingress_only])
+        app.router.add_get("/", worker.index)
+        app.router.add_post("/", worker.change)
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        await web.TCPSite(runner, "0.0.0.0", 8090).start()
+        if options.get("test_on_start", True):
+            try:
+                await worker.set_mode("test")
+            except ValueError as exc:
+                LOG.info("Testmodus wartet auf lokale Konfiguration: %s", exc)
+        await worker.watch()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -1,0 +1,46 @@
+# Einfahrt ALPR · Home Assistant OS
+
+Ereignisgesteuerte Fahrzeug- und Kennzeichenerkennung für lokale, bereits
+vorhandene Kameras. Ein kurz geöffneter HTTP-MJPEG-Stream liefert die Bilder.
+YOLOX verfolgt Fahrzeugrahmen. FastALPR gleicht nur die lokal freigegebenen
+Kennzeichen exakt ab. Der Build lädt die frei verfügbaren Modelle. Bei der
+Erkennung selbst werden weder Bilder noch Kennzeichen an einen OCR-Dienst gesendet.
+
+## Installation und Konfiguration
+
+1. Unter **Einstellungen → Apps → App-Store → ⋮ → Repositories** die URL
+   dieses GitHub-Repositorys eintragen und **Einfahrt ALPR** installieren.
+2. Unter **Konfiguration** ausschließlich lokal setzen:
+   - **camera_entity**: die vorhandene Stream-Entität der Kamera.
+   - **motion_entity**: den vorhandenen Binärsensor für Bewegung.
+   - **plates**: die Liste der freigegebenen Kennzeichen.
+   - **roi**: vier relative Werte `links,oben,rechts,unten` im Bereich 0 bis 1.
+     Nur die eigene Einfahrt einschließen.
+   - **direction_axis**, **inside**, **boundary**, **margin**: Achse, Innenseite,
+     Linie und Totband innerhalb des Ausschnitts.
+   - **timezone**: IANA-Zeitzone für Push-Zeitangaben. **notify_service** erst
+     für einen späteren Produktivtest konfigurieren.
+   - Optional **vehicle_event_entity**: eine bestätigte Fahrzeug-Ereignisentität
+     derselben Kamera. Leerlassen, wenn die Integration nur Bewegung meldet.
+3. **production_allowed** auf `false` belassen. App starten und ihre
+   Weboberfläche öffnen. **test_on_start** ist standardmäßig aktiv. Eine
+   unvollständige Konfiguration verhindert den Zugriff auf Kamerabilder.
+   Die Weboberfläche erlaubt jederzeit das Ausschalten oder erneute Scharfschalten.
+
+Die App benötigt keinen Host-Port, keine öffentliche Freigabe und keinen
+Account für Kennzeichenerkennung. Sie nutzt den Supervisor für vorhandene
+Home-Assistant-Entitäten. Die Oberfläche ist als Admin-Ingress konfiguriert.
+
+## Fahrtest und Aktualisierung
+
+Zuerst ausfahren und danach einfahren. Im Testmodus werden keine Pushs
+verschickt. Die Berichte zeigen Zeit bis zum Bild, Erkennungsdauer und
+Messwerte der beiden Backends auf denselben Frames. Eine fehlende Erkennung
+ändert den Anwesenheitszustand nicht. Produktionsbetrieb erfordert eine
+eigene Freigabe in der Konfiguration und eine bewusste Auswahl in der
+Weboberfläche.
+
+Updates erscheinen im App-Store nach Veröffentlichung einer neuen
+`version` in diesem Repository. Beim Entfernen zuerst die App stoppen,
+dann die App samt Daten deinstallieren und das Repository aus dem Store
+entfernen. Es werden keine bestehenden Automationen bearbeitet.
